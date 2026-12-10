@@ -740,6 +740,16 @@ static void motor_steps_impl(int xsteps, int ysteps, int stepspeed_x,
   syslog(LOG_DEBUG, " -> steps, X %d (speed %d), Y %d (speed %d)\n", steps.x,
          eff_speed_x, steps.y, eff_speed_y);
 
+  // Zero-step axes must not drag the shared-speed fallback below the
+  // moving axis' speed (the fallback is min() over both requested
+  // speeds): give idle axes the moving axis' speed so pan-only and
+  // tilt-only moves run at their own per-axis limit. Diagonal moves
+  // keep min() lockstep.
+  if (steps.x == 0)
+    eff_speed_x = eff_speed_y;
+  if (steps.y == 0)
+    eff_speed_y = eff_speed_x;
+
   if (uses_shared_motor_data_channel() && steps.x != 0 && steps.y != 0) {
     struct motors_steps x_only = {.x = steps.x, .y = 0};
     struct motors_steps y_only = {.x = 0, .y = steps.y};
@@ -783,6 +793,13 @@ static void compute_axis_speeds(int requested_speed_x, int requested_speed_y,
     *y_speed = sanitize_requested_speed(ys, last_known_speed);
 }
 
+// Per-axis speed. Kernels without the MOTOR_SPEED_AXIS ioctl (0x8) expose a
+// single shared TCU clock for both motors (motor_speed() writes one
+// mdev->tcu_speed), so the fallback picks the SLOWER of the two requested
+// speeds for THIS move and re-applies it before every MOTOR_MOVE. No state
+// is kept across moves, so pan-only, tilt-only and diagonal moves all run
+// at a speed no higher than either axis' configured cap; the faster axis
+// merely finishes later.
 static void motor_set_axis_speed(int x_speed, int y_speed) {
   static bool axis_speed_unsupported_logged = false;
 
@@ -797,6 +814,8 @@ static void motor_set_axis_speed(int x_speed, int y_speed) {
 
   // Some kernels do not support per-axis speed ioctl (0x8).
   if ((errno == EINVAL || errno == ENOTTY || errno == ENOSYS)) {
+    // Per-move shared-speed fallback: honor per-axis PTZ speeds as far as
+    // the single shared TCU clock allows.
     int fallback_speed = (x_speed < y_speed) ? x_speed : y_speed;
     if (fallback_speed < MOTOR1_MIN_SPEED)
       fallback_speed = MOTOR1_MIN_SPEED;
@@ -804,7 +823,8 @@ static void motor_set_axis_speed(int x_speed, int y_speed) {
       fallback_speed = MOTOR1_MAX_SPEED;
     if (!axis_speed_unsupported_logged) {
       syslog(LOG_INFO,
-             "MOTOR_SPEED_AXIS unsupported, falling back to MOTOR_SPEED");
+             "MOTOR_SPEED_AXIS unsupported; using shared speed fallback "
+             "(min of per-axis speeds, per move)");
       axis_speed_unsupported_logged = true;
     }
     motor_ioctl(MOTOR_SPEED, &fallback_speed);
@@ -926,11 +946,18 @@ void motor_steps(int xsteps, int ysteps, int stepspeed) {
   motor_steps_impl(xsteps, ysteps, stepspeed, stepspeed, false, true);
 }
 
-// Homing variant: per-axis speeds, config speed-cap bypass (homing may run
-// faster than the PTZ speed when a homing_speed_* override is set).
-static void motor_steps_capped(int xsteps, int ysteps, int speed_x,
-                               int speed_y) {
-  motor_steps_impl(xsteps, ysteps, speed_x, speed_y, true, true);
+// Homing variant: per-axis speeds. When a homing_speed_* override is set
+// for an axis, the per-axis config speed cap is bypassed for that axis only
+// (homing grinds against mechanical stops and may legitimately run faster
+// than the PTZ speed). With no overrides configured this behaves exactly
+// like motor_steps(): requested speed clamped by the config speed cap.
+// Name is intentional: this helper bypasses the cap only when overrides
+// demand it.
+static void motor_steps_unrestricted(int xsteps, int ysteps, int speed_x,
+                                     int speed_y) {
+  bool bypass = ((g_cfg.pan.homing_speed > 0) ||
+                 (g_cfg.tilt.homing_speed > 0));
+  motor_steps_impl(xsteps, ysteps, speed_x, speed_y, bypass, true);
 }
 
 static int execute_profile_phase(int total, int phase_end, int xsteps,
@@ -1285,8 +1312,8 @@ static int enhanced_homing_daemon(int stepspeed) {
 
   // Per-axis homing speed overrides (homing_speed_pan/homing_speed_tilt).
   // 0/unset falls back to the caller's speed (startup: last_known_speed,
-  // reset request: requested speed). Overrides intentionally bypass the
-  // per-axis config speed cap inside motor_steps_capped().
+  // reset request: requested speed). Overrides bypass the per-axis config
+  // speed cap inside motor_steps_unrestricted().
   int homing_speed_x = sanitize_requested_speed(
       homing_speed_for(&g_cfg.pan, stepspeed), stepspeed);
   int homing_speed_y = sanitize_requested_speed(
@@ -1358,7 +1385,7 @@ static int enhanced_homing_daemon(int stepspeed) {
       status.y);
     syslog(LOG_DEBUG, "Enhanced homing phase 1: dx=%d dy=%d speed=%d/%d",
       half_x, half_y, homing_speed_x, homing_speed_y);
-    motor_steps_capped(half_x, half_y, homing_speed_x, homing_speed_y);
+    motor_steps_unrestricted(half_x, half_y, homing_speed_x, homing_speed_y);
   if (wait_until_idle(t1_ms, 100) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing phase 1 to complete.");
@@ -1373,7 +1400,7 @@ static int enhanced_homing_daemon(int stepspeed) {
       status.y);
     syslog(LOG_DEBUG, "Enhanced homing phase 2: dx=%d dy=%d speed=%d/%d",
       -full_x, -full_y, homing_speed_x, homing_speed_y);
-    motor_steps_capped(-full_x, -full_y, homing_speed_x, homing_speed_y);
+    motor_steps_unrestricted(-full_x, -full_y, homing_speed_x, homing_speed_y);
   if (wait_until_idle(t2_ms, 100) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing phase 2 to complete.");
@@ -1404,7 +1431,7 @@ static int enhanced_homing_daemon(int stepspeed) {
       status.y);
     syslog(LOG_DEBUG, "Enhanced homing phase 3: dx=%d dy=%d speed=%d/%d",
       half_x, half_y, homing_speed_x, homing_speed_y);
-    motor_steps_capped(half_x, half_y, homing_speed_x, homing_speed_y);
+    motor_steps_unrestricted(half_x, half_y, homing_speed_x, homing_speed_y);
   if (wait_until_idle(t3_ms, 100) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing center move to complete.");
@@ -1429,7 +1456,8 @@ static int enhanced_homing_daemon(int stepspeed) {
              "delta=%d,%d",
              status.x, status.y, center_x, center_y, corr_dx, corr_dy);
       physical_delta_to_steps(&corr_dx, &corr_dy);
-      motor_steps_capped(corr_dx, corr_dy, homing_speed_x, homing_speed_y);
+      motor_steps_unrestricted(corr_dx, corr_dy, homing_speed_x,
+                               homing_speed_y);
       if (wait_until_idle(t3_ms, 100) != 0) {
         syslog(LOG_DEBUG,
                "Timeout waiting for enhanced homing center correction.");
