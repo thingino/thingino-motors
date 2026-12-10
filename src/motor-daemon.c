@@ -29,6 +29,7 @@ typedef struct {
   int speed;     // max/default speed for axis
   int accel;     // acceleration in steps/s^2 (0 disables ramping)
   int timeout;   // seconds
+  int homing_speed; // homing-only speed override (0 = run homing at normal speed)
 } AxisCfg;
 
 typedef struct {
@@ -263,6 +264,8 @@ static void sanitize_axis_cfg(AxisCfg *axis) {
     axis->timeout = 0;
   if (axis->home < 0)
     axis->home = 0;
+  if (axis->homing_speed < 0)
+    axis->homing_speed = 0;
   if (axis->max_steps > 0 && axis->home > axis->max_steps)
     axis->home = axis->max_steps / 2;
 }
@@ -391,6 +394,10 @@ static bool parse_modern_layout(JsonValue *root, JsonValue *motors) {
   parsed |= json_get_int_jct(motors, "timeout_tilt", &g_cfg.tilt.timeout);
   parsed |= json_get_int_jct(motors, "home_pan", &g_cfg.pan.home);
   parsed |= json_get_int_jct(motors, "home_tilt", &g_cfg.tilt.home);
+  parsed |= json_get_int_jct(motors, "homing_speed_pan",
+                             &g_cfg.pan.homing_speed);
+  parsed |= json_get_int_jct(motors, "homing_speed_tilt",
+                             &g_cfg.tilt.homing_speed);
 
   return parsed;
 }
@@ -427,6 +434,7 @@ static bool parse_legacy_layout(JsonValue *root) {
     parsed |= json_get_int_jct(pan, "speed", &g_cfg.pan.speed);
     parsed |= json_get_int_jct(pan, "accel", &g_cfg.pan.accel);
     parsed |= json_get_int_jct(pan, "timeout", &g_cfg.pan.timeout);
+    parsed |= json_get_int_jct(pan, "homing_speed", &g_cfg.pan.homing_speed);
   }
 
   JsonValue *tilt = get_object_item(root, "tilt");
@@ -436,6 +444,7 @@ static bool parse_legacy_layout(JsonValue *root) {
     parsed |= json_get_int_jct(tilt, "speed", &g_cfg.tilt.speed);
     parsed |= json_get_int_jct(tilt, "accel", &g_cfg.tilt.accel);
     parsed |= json_get_int_jct(tilt, "timeout", &g_cfg.tilt.timeout);
+    parsed |= json_get_int_jct(tilt, "homing_speed", &g_cfg.tilt.homing_speed);
   }
 
   return parsed;
@@ -572,6 +581,11 @@ enum motor_status {
   // idle/running status without changing the wire format for any other
   // command. Keep this enum's values identical to the copy in motor.c.
   MOTOR_RELOAD_FAILED,
+  // Sentinel for IPC replies the client could not read in full or that
+  // arrived garbled (short read, reconnect, stray text on the socket).
+  // Never produced by MOTOR_GET_STATUS. Keep this enum's values identical
+  // to the copy in motor.c.
+  MOTOR_STATUS_INVALID,
 };
 
 struct request {
@@ -641,14 +655,26 @@ static bool motion_cancelled = false;
 
 // Forward declaration used by motor_steps() before definition below.
 static int wait_until_idle(int timeout_ms, int poll_ms);
-static void compute_axis_speeds(int requested_speed, int *x_speed,
-                                int *y_speed);
+static void compute_axis_speeds(int requested_speed_x, int requested_speed_y,
+                                int *x_speed, int *y_speed,
+                                bool bypass_speed_cap);
 static void motor_set_axis_speed(int x_speed, int y_speed);
 static bool motion_is_cancelled(unsigned int generation);
 static void write_motion_active_flag(void);
 static void remove_motion_active_flag(void);
 static int get_motion_timeout_ms(void);
 static void physical_delta_to_steps(int *dx, int *dy);
+
+// Homing-only speed override. homing_speed_pan/homing_speed_tilt (0 or
+// unset) keep the stock behavior: homing runs at the caller's speed clamped
+// by the per-axis config speed. When set, the override is used verbatim for
+// that axis (sanitized later against the driver's hard limits) and
+// intentionally bypasses compute_axis_speeds()'s config clamp — homing
+// grinds against mechanical stops and may legitimately run faster than the
+// PTZ speed cap.
+static int homing_speed_for(const AxisCfg *axis, int fallback) {
+  return (axis && axis->homing_speed > 0) ? axis->homing_speed : fallback;
+}
 
 // Derive the default speed from the loaded config. Shared between startup
 // and the 'R' (reload) IPC command so both apply identical semantics.
@@ -697,7 +723,8 @@ void motor_ioctl(int cmd, void *arg) {
   }
 }
 
-static void motor_steps_impl(int xsteps, int ysteps, int stepspeed,
+static void motor_steps_impl(int xsteps, int ysteps, int stepspeed_x,
+                             int stepspeed_y, bool bypass_speed_cap,
                              bool wait_before) {
   struct motors_steps steps;
 
@@ -709,13 +736,24 @@ static void motor_steps_impl(int xsteps, int ysteps, int stepspeed,
   steps.y = (motor_inversion_state & MOTOR_INVERT_Y) ? -ysteps : ysteps;
 
   syslog(LOG_DEBUG, "Starting relative move");
-  int eff_speed_x = stepspeed;
-  int eff_speed_y = stepspeed;
+  int eff_speed_x = sanitize_requested_speed(stepspeed_x, last_known_speed);
+  int eff_speed_y = sanitize_requested_speed(stepspeed_y, last_known_speed);
 
-  compute_axis_speeds(stepspeed, &eff_speed_x, &eff_speed_y);
+  compute_axis_speeds(stepspeed_x, stepspeed_y, &eff_speed_x, &eff_speed_y,
+                      bypass_speed_cap);
 
   syslog(LOG_DEBUG, " -> steps, X %d (speed %d), Y %d (speed %d)\n", steps.x,
          eff_speed_x, steps.y, eff_speed_y);
+
+  // Zero-step axes must not drag the shared-speed fallback below the
+  // moving axis' speed (the fallback is min() over both requested
+  // speeds): give idle axes the moving axis' speed so pan-only and
+  // tilt-only moves run at their own per-axis limit. Diagonal moves
+  // keep min() lockstep.
+  if (steps.x == 0)
+    eff_speed_x = eff_speed_y;
+  if (steps.y == 0)
+    eff_speed_y = eff_speed_x;
 
   if (uses_shared_motor_data_channel() && steps.x != 0 && steps.y != 0) {
     struct motors_steps x_only = {.x = steps.x, .y = 0};
@@ -741,12 +779,13 @@ static void motor_steps_impl(int xsteps, int ysteps, int stepspeed,
   syslog(LOG_DEBUG, "Finished setting relative move");
 }
 
-static void compute_axis_speeds(int requested_speed, int *x_speed,
-                                int *y_speed) {
-  int xs = requested_speed;
-  int ys = requested_speed;
+static void compute_axis_speeds(int requested_speed_x, int requested_speed_y,
+                                int *x_speed, int *y_speed,
+                                bool bypass_speed_cap) {
+  int xs = requested_speed_x;
+  int ys = requested_speed_y;
 
-  if (g_cfg.loaded) {
+  if (!bypass_speed_cap && g_cfg.loaded) {
     if (g_cfg.pan.speed > 0 && xs > g_cfg.pan.speed)
       xs = g_cfg.pan.speed;
     if (g_cfg.tilt.speed > 0 && ys > g_cfg.tilt.speed)
@@ -754,11 +793,18 @@ static void compute_axis_speeds(int requested_speed, int *x_speed,
   }
 
   if (x_speed)
-    *x_speed = xs;
+    *x_speed = sanitize_requested_speed(xs, last_known_speed);
   if (y_speed)
-    *y_speed = ys;
+    *y_speed = sanitize_requested_speed(ys, last_known_speed);
 }
 
+// Per-axis speed. Kernels without the MOTOR_SPEED_AXIS ioctl (0x8) expose a
+// single shared TCU clock for both motors (motor_speed() writes one
+// mdev->tcu_speed), so the fallback picks the SLOWER of the two requested
+// speeds for THIS move and re-applies it before every MOTOR_MOVE. No state
+// is kept across moves, so pan-only, tilt-only and diagonal moves all run
+// at a speed no higher than either axis' configured cap; the faster axis
+// merely finishes later.
 static void motor_set_axis_speed(int x_speed, int y_speed) {
   static bool axis_speed_unsupported_logged = false;
 
@@ -773,6 +819,8 @@ static void motor_set_axis_speed(int x_speed, int y_speed) {
 
   // Some kernels do not support per-axis speed ioctl (0x8).
   if ((errno == EINVAL || errno == ENOTTY || errno == ENOSYS)) {
+    // Per-move shared-speed fallback: honor per-axis PTZ speeds as far as
+    // the single shared TCU clock allows.
     int fallback_speed = (x_speed < y_speed) ? x_speed : y_speed;
     if (fallback_speed < MOTOR1_MIN_SPEED)
       fallback_speed = MOTOR1_MIN_SPEED;
@@ -780,7 +828,8 @@ static void motor_set_axis_speed(int x_speed, int y_speed) {
       fallback_speed = MOTOR1_MAX_SPEED;
     if (!axis_speed_unsupported_logged) {
       syslog(LOG_INFO,
-             "MOTOR_SPEED_AXIS unsupported, falling back to MOTOR_SPEED");
+             "MOTOR_SPEED_AXIS unsupported; using shared speed fallback "
+             "(min of per-axis speeds, per move)");
       axis_speed_unsupported_logged = true;
     }
     motor_ioctl(MOTOR_SPEED, &fallback_speed);
@@ -851,6 +900,16 @@ static void motor_get_maxsteps_sysfs(unsigned int *maxx, unsigned int *maxy) {
     *maxy = y;
 }
 
+// Single send path for every struct reply on the client socket. SIGPIPE is
+// ignored, so a vanished client surfaces here as a short write or EPIPE;
+// log it and carry on serving the next connection instead of dying.
+static void send_motor_reply(int fd, const struct motor_message *msg) {
+  ssize_t n = write(fd, msg, sizeof(*msg));
+  if (n != (ssize_t)sizeof(*msg))
+    syslog(LOG_INFO, "reply to client incomplete (%zd of %zu bytes, %s)", n,
+           sizeof(*msg), strerror(errno));
+}
+
 void motor_status_get(struct motor_message *msg) {
   if (!msg)
     return;
@@ -899,7 +958,21 @@ int motor_is_busy() {
 }
 
 void motor_steps(int xsteps, int ysteps, int stepspeed) {
-  motor_steps_impl(xsteps, ysteps, stepspeed, true);
+  motor_steps_impl(xsteps, ysteps, stepspeed, stepspeed, false, true);
+}
+
+// Homing variant: per-axis speeds. When a homing_speed_* override is set
+// for an axis, the per-axis config speed cap is bypassed for that axis only
+// (homing grinds against mechanical stops and may legitimately run faster
+// than the PTZ speed). With no overrides configured this behaves exactly
+// like motor_steps(): requested speed clamped by the config speed cap.
+// Name is intentional: this helper bypasses the cap only when overrides
+// demand it.
+static void motor_steps_unrestricted(int xsteps, int ysteps, int speed_x,
+                                     int speed_y) {
+  bool bypass = ((g_cfg.pan.homing_speed > 0) ||
+                 (g_cfg.tilt.homing_speed > 0));
+  motor_steps_impl(xsteps, ysteps, speed_x, speed_y, bypass, true);
 }
 
 static int execute_profile_phase(int total, int phase_end, int xsteps,
@@ -932,7 +1005,7 @@ static int execute_profile_phase(int total, int phase_end, int xsteps,
   if (chunk_x == 0 && chunk_y == 0)
     return 0;
 
-  motor_steps_impl(chunk_x, chunk_y, speed_now, false);
+  motor_steps_impl(chunk_x, chunk_y, speed_now, speed_now, false, false);
   if (wait_until_idle(timeout_ms, 10) != 0)
     return -1;
 
@@ -1050,7 +1123,18 @@ static int run_profiled_move(int xsteps, int ysteps, int requested_speed,
   if (total <= 0)
     return 0;
 
-  compute_axis_speeds(requested_speed, &max_speed_x, &max_speed_y);
+  compute_axis_speeds(requested_speed, requested_speed, &max_speed_x,
+                      &max_speed_y, false);
+
+  // Same rule as motor_steps_impl(): an axis with zero steps must not drag
+  // the shared TCU clock (the per-move min() fallback on kernels without
+  // MOTOR_SPEED_AXIS) below the speed of the axis that is actually moving.
+  // Without this, pan-only profiled moves run at the tilt speed and vice
+  // versa whenever the two configured speeds differ.
+  if (xsteps == 0)
+    max_speed_x = max_speed_y;
+  if (ysteps == 0)
+    max_speed_y = max_speed_x;
 
   int max_speed = max_speed_x;
   if (max_speed_y < max_speed)
@@ -1251,6 +1335,17 @@ static int enhanced_homing_daemon(int stepspeed) {
   struct motor_message status;
   motor_status_get(&status);
 
+  // Per-axis homing speed overrides (homing_speed_pan/homing_speed_tilt).
+  // 0/unset falls back to the caller's speed (startup: last_known_speed,
+  // reset request: requested speed). Overrides bypass the per-axis config
+  // speed cap inside motor_steps_unrestricted().
+  int homing_speed_x = sanitize_requested_speed(
+      homing_speed_for(&g_cfg.pan, stepspeed), stepspeed);
+  int homing_speed_y = sanitize_requested_speed(
+      homing_speed_for(&g_cfg.tilt, stepspeed), stepspeed);
+  syslog(LOG_DEBUG, "Enhanced homing speeds: x=%d y=%d (requested fallback=%d)",
+         homing_speed_x, homing_speed_y, stepspeed);
+
   unsigned int cfg_x = (g_cfg.loaded && g_cfg.pan.max_steps > 0)
                            ? (unsigned int)g_cfg.pan.max_steps
                            : 0;
@@ -1313,9 +1408,9 @@ static int enhanced_homing_daemon(int stepspeed) {
     motor_status_get(&status);
     syslog(LOG_DEBUG, "Enhanced homing pre-phase1: pos=%d,%d", status.x,
       status.y);
-    syslog(LOG_DEBUG, "Enhanced homing phase 1: dx=%d dy=%d speed=%d", half_x,
-      half_y, stepspeed);
-    motor_steps(half_x, half_y, stepspeed);
+    syslog(LOG_DEBUG, "Enhanced homing phase 1: dx=%d dy=%d speed=%d/%d",
+      half_x, half_y, homing_speed_x, homing_speed_y);
+    motor_steps_unrestricted(half_x, half_y, homing_speed_x, homing_speed_y);
   if (wait_until_idle(t1_ms, 100) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing phase 1 to complete.");
@@ -1328,9 +1423,9 @@ static int enhanced_homing_daemon(int stepspeed) {
     motor_status_get(&status);
     syslog(LOG_DEBUG, "Enhanced homing pre-phase2: pos=%d,%d", status.x,
       status.y);
-    syslog(LOG_DEBUG, "Enhanced homing phase 2: dx=%d dy=%d speed=%d", -full_x,
-      -full_y, stepspeed);
-    motor_steps(-full_x, -full_y, stepspeed);
+    syslog(LOG_DEBUG, "Enhanced homing phase 2: dx=%d dy=%d speed=%d/%d",
+      -full_x, -full_y, homing_speed_x, homing_speed_y);
+    motor_steps_unrestricted(-full_x, -full_y, homing_speed_x, homing_speed_y);
   if (wait_until_idle(t2_ms, 100) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing phase 2 to complete.");
@@ -1340,12 +1435,28 @@ static int enhanced_homing_daemon(int stepspeed) {
     syslog(LOG_DEBUG, "Enhanced homing post-phase2: pos=%d,%d", status.x,
       status.y);
 
+    /* Phase 2 ends with both axes parked on the 0-end mechanical stop.
+     * Open-loop steppers lose steps while grinding against the stop, but the
+     * driver keeps counting them, so the raw counter no longer maps to the
+     * physical position. The stop is a known reference: re-anchor both
+     * counters to zero before the centering moves. */
+    struct motor_reset_data anchor = {
+        .x_max_steps = (unsigned int)x_max,
+        .y_max_steps = (unsigned int)y_max,
+        .x_cur_step = 0,
+        .y_cur_step = 0,
+    };
+    syslog(LOG_INFO,
+           "Enhanced homing: re-anchoring counters at 0-end stop (was %d,%d)",
+           status.x, status.y);
+    motor_ioctl(MOTOR_RESET, &anchor);
+
     motor_status_get(&status);
     syslog(LOG_DEBUG, "Enhanced homing pre-phase3: pos=%d,%d", status.x,
       status.y);
-    syslog(LOG_DEBUG, "Enhanced homing phase 3: dx=%d dy=%d speed=%d", half_x,
-      half_y, stepspeed);
-    motor_steps(half_x, half_y, stepspeed);
+    syslog(LOG_DEBUG, "Enhanced homing phase 3: dx=%d dy=%d speed=%d/%d",
+      half_x, half_y, homing_speed_x, homing_speed_y);
+    motor_steps_unrestricted(half_x, half_y, homing_speed_x, homing_speed_y);
   if (wait_until_idle(t3_ms, 100) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing center move to complete.");
@@ -1370,7 +1481,8 @@ static int enhanced_homing_daemon(int stepspeed) {
              "delta=%d,%d",
              status.x, status.y, center_x, center_y, corr_dx, corr_dy);
       physical_delta_to_steps(&corr_dx, &corr_dy);
-      motor_steps(corr_dx, corr_dy, stepspeed);
+      motor_steps_unrestricted(corr_dx, corr_dy, homing_speed_x,
+                               homing_speed_y);
       if (wait_until_idle(t3_ms, 100) != 0) {
         syslog(LOG_DEBUG,
                "Timeout waiting for enhanced homing center correction.");
@@ -1482,6 +1594,14 @@ static void daemonsetup() {
   // TODO: Implement a working signal handler */
   signal(SIGCHLD, SIG_IGN);
   signal(SIGHUP, SIG_IGN);
+  // A client vanishing between our write() and its read() must not kill the
+  // whole daemon: write() on that socket raises SIGPIPE, whose default
+  // action is process termination. This produced silent daemon deaths with
+  // no syslog/dmesg trace (e.g. the web UI save path runs "motors -R",
+  // whose busy window outlives short-lived CGI clients). Reply writes are
+  // checked instead; a dead client costs one incomplete reply, not the
+  // daemon.
+  signal(SIGPIPE, SIG_IGN);
 
   /* Fork off for the second time*/
   pid = fork();
@@ -1500,6 +1620,12 @@ static void daemonsetup() {
   /* Change the working directory */
   chdir("/dev/");
 
+  // uClibc caches the syslog socket fd in a static on the first
+  // syslog() call; main() syslogs before daemonizing, so close it
+  // here or the wipe below leaves LogFile stale and /dev/motor
+  // can land on the stale fd number.
+  closelog();
+
   /* Close all open file descriptors */
   int x;
   for (x = sysconf(_SC_OPEN_MAX); x >= 0; x--) {
@@ -1508,6 +1634,29 @@ static void daemonsetup() {
 
   /* Open the log file */
   openlog("motors-daemon", LOG_PID, LOG_DAEMON);
+
+  // Reserve the three stdio descriptors before any socket is created.
+  // S59motor launches this daemon with stderr closed (fd 2 free), so the
+  // listening socket's accepted client fds land on the free stdio slots;
+  // any library then writing to stderr inside a request handler (libjct's
+  // parse_json_file() prints "Error: Failed to open file
+  // '/etc/prudynt.json'" when that file is absent) is delivered to the
+  // client socket ahead of the reply. Clients read those bytes as the
+  // status struct and reject the ack ("Garbled reply from motors-daemon"
+  // on every 'motors -R'). Pointing closed stdio fds at /dev/null is
+  // standard daemon hygiene and keeps accept() allocations clear of
+  // fds 0/1/2.
+  for (int i = 0; i < 3; i++) {
+    if (fcntl(i, F_GETFD) != -1)
+      continue;
+    int nfd = open("/dev/null", O_RDWR);
+    if (nfd < 0)
+      continue;
+    if (nfd != i) {
+      dup2(nfd, i);
+      close(nfd);
+    }
+  }
 }
 
 void requestcleanup() {
@@ -1670,7 +1819,8 @@ int main(int argc, char *argv[]) {
              "clientfd is invalid after connection accept, socket doesnt work "
              "and is %i errno : %i",
              clientfd, errno);
-      syslog(LOG_DEBUG, "exiting...");
+      syslog(LOG_ERR, "accept() failed: %d (%s); exiting", errno,
+             strerror(errno));
       exit(EXIT_FAILURE);
     }
     syslog(LOG_DEBUG, "Accepting a connection\n");
@@ -1898,23 +2048,31 @@ int main(int argc, char *argv[]) {
         // functional parity
         motor_status_get_logical(&motor_message);
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
         break;
       case 'j': // get json
         motor_status_get_logical(&motor_message);
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
         break;
       case 'p': // get simple x y position
         motor_status_get_logical(&motor_message);
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
 
         break;
       case 'b': // is busy
         motor_status_get_logical(&motor_message);
+        // The kernel only reports MOTOR_IS_RUNNING once its motor thread
+        // services a queued move; a freshly dispatched profiled move (and
+        // every poll before the first MOTOR_MOVE ioctl lands) still reads
+        // as MOTOR_IS_STOP, which made "motors -b" report 0 while a move
+        // was visibly running. Our own motion-active flag covers that gap
+        // (async workers and the goback/cruise tracker maintain it).
+        if (access(MOTOR_ACTIVE_FLAG, F_OK) == 0)
+          motor_message.status = MOTOR_IS_RUNNING;
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
 
         break;
       case 's': // set speed
@@ -1961,9 +2119,14 @@ int main(int argc, char *argv[]) {
         // move and let it wind down before rewriting the config under it.
         motion_cancel_all(true);
         remove_motion_active_flag();
-        if (wait_until_idle(2000, 20) != 0)
+        // Keep this window short: the client that asked for the reload may
+        // already be gone (short-lived CGI), and the daemon serves one
+        // connection at a time -- a long busy window stalls every later
+        // motors command. SIGPIPE is ignored, so a vanished client only
+        // costs us the ack write, not the daemon.
+        if (wait_until_idle(400, 20) != 0)
           syslog(LOG_WARNING,
-                 "motors -R: motors still moving after 2s wait; reloading "
+                 "motors -R: motors still moving after 0.4s wait; reloading "
                  "config anyway");
         usleep(50 * 1000); // let cancelled workers pass their final checks
 
@@ -2024,13 +2187,13 @@ int main(int argc, char *argv[]) {
           motor_status_get_logical(&motor_message);
           if (!reload_ok)
             motor_message.status = MOTOR_RELOAD_FAILED;
-          write(clientfd, &motor_message, sizeof(struct motor_message));
+          send_motor_reply(clientfd, &motor_message);
         }
         break;
       case 'S': // show status
         motor_status_get_logical(&motor_message);
         motor_message.inversion_state = motor_inversion_state;
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
         syslog(LOG_DEBUG, "Sent motor status");
         break;
       }

@@ -42,6 +42,9 @@ enum motor_status {
   // matching enum in motor-daemon.c. Values must stay identical between the
   // two copies.
   MOTOR_RELOAD_FAILED,
+  // Daemon-side marker for a reply it could not produce or we could not
+  // read reliably (short read/garble fill-in below). Not a kernel status.
+  MOTOR_STATUS_INVALID,
 };
 
 struct request {
@@ -66,6 +69,31 @@ struct motor_message {
   unsigned int y_max_steps;
   unsigned int inversion_state; // Report the inversion state
 };
+
+// A struct reply is only trustworthy when it arrives in one full read. A
+// short read (daemon mid-death, socket hiccup) used to leave the rest of
+// the struct holding stale stack bytes, which "motors -R" then printed as
+// absurd JSON like {"status":"1701603681","xpos":"1869771333",...} --
+// those values are literally the ASCII bytes of an error string. Read the
+// full struct, validate the status enum, and fail loudly instead.
+static bool read_motor_reply(int fd, struct motor_message *msg) {
+  size_t total = 0;
+  char *buf = (char *)msg;
+
+  while (total < sizeof(*msg)) {
+    ssize_t n = read(fd, buf + total, sizeof(*msg) - total);
+    if (n <= 0) {
+      fprintf(stderr, "No valid reply from motors-daemon\n");
+      return false;
+    }
+    total += (size_t)n;
+  }
+  if (msg->status < MOTOR_IS_STOP || msg->status > MOTOR_STATUS_INVALID) {
+    fprintf(stderr, "Garbled reply from motors-daemon\n");
+    return false;
+  }
+  return true;
+}
 
 static bool value_is_truthy(const char *value) {
   if (!value || !*value)
@@ -371,7 +399,8 @@ int main(int argc, char *argv[]) {
       write(serverfd, &request_message, sizeof(struct request));
 
       struct motor_message status;
-      read(serverfd, &status, sizeof(struct motor_message));
+      if (!read_motor_reply(serverfd, &status))
+        return EXIT_FAILURE;
       debug_log("RX json status: x=%d y=%d speed=%d status=%d", status.x,
                 status.y, status.speed, status.status);
 
@@ -387,7 +416,8 @@ int main(int argc, char *argv[]) {
       write(serverfd, &request_message, sizeof(struct request));
 
       struct motor_message initial;
-      read(serverfd, &initial, sizeof(struct motor_message));
+      if (!read_motor_reply(serverfd, &initial))
+        return EXIT_FAILURE;
       debug_log("RX init: x=%d y=%d xmax=%u ymax=%u speed=%d invert=%u",
                 initial.x, initial.y, initial.x_max_steps, initial.y_max_steps,
                 initial.speed, initial.inversion_state);
@@ -403,7 +433,8 @@ int main(int argc, char *argv[]) {
       write(serverfd, &request_message, sizeof(struct request));
 
       struct motor_message pos;
-      read(serverfd, &pos, sizeof(struct motor_message));
+      if (!read_motor_reply(serverfd, &pos))
+        return EXIT_FAILURE;
       debug_log("RX position: x=%d y=%d", pos.x, pos.y);
 
       xy_pos(&pos);
@@ -429,7 +460,8 @@ int main(int argc, char *argv[]) {
       write(serverfd, &request_message, sizeof(struct request));
 
       struct motor_message stat;
-      read(serverfd, &stat, sizeof(struct motor_message));
+      if (!read_motor_reply(serverfd, &stat))
+        return EXIT_FAILURE;
       debug_log("RX status: x=%d y=%d speed=%d status=%d", stat.x, stat.y,
                 stat.speed, stat.status);
 
@@ -467,15 +499,14 @@ int main(int argc, char *argv[]) {
       write(serverfd, &request_message, sizeof(struct request));
 
       struct motor_message reloaded;
-      ssize_t reload_n =
-          read(serverfd, &reloaded, sizeof(struct motor_message));
-      if (reload_n != (ssize_t)sizeof(struct motor_message)) {
+      if (!read_motor_reply(serverfd, &reloaded)) {
         // An older daemon has no 'R' handler: it silently drops the request
-        // and closes the connection, so read() returns 0. Fail loudly rather
-        // than pretending the reload happened.
+        // and closes the connection, so read() returns 0. A short read can
+        // also mean the daemon died mid-reply. Fail loudly rather than
+        // pretending the reload happened.
         fprintf(stderr,
-                "Reload not acknowledged; is the running motors-daemon too "
-                "old to support -R?\n");
+                "Reload not acknowledged (short/failed read); is the running "
+                "motors-daemon too old to support -R, or did it exit?\n");
         return EXIT_FAILURE;
       }
       debug_log("RX reload ack: x=%d y=%d speed=%d invert=%u status=%d",
@@ -505,7 +536,8 @@ int main(int argc, char *argv[]) {
       write(serverfd, &request_message, sizeof(struct request));
 
       struct motor_message busy;
-      read(serverfd, &busy, sizeof(struct motor_message));
+      if (!read_motor_reply(serverfd, &busy))
+        return EXIT_FAILURE;
       debug_log("RX busy: status=%d", busy.status);
       if (busy.status == MOTOR_IS_RUNNING) {
         printf("1\n");
