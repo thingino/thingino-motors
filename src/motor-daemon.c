@@ -581,6 +581,11 @@ enum motor_status {
   // idle/running status without changing the wire format for any other
   // command. Keep this enum's values identical to the copy in motor.c.
   MOTOR_RELOAD_FAILED,
+  // Sentinel for IPC replies the client could not read in full or that
+  // arrived garbled (short read, reconnect, stray text on the socket).
+  // Never produced by MOTOR_GET_STATUS. Keep this enum's values identical
+  // to the copy in motor.c.
+  MOTOR_STATUS_INVALID,
 };
 
 struct request {
@@ -895,6 +900,16 @@ static void motor_get_maxsteps_sysfs(unsigned int *maxx, unsigned int *maxy) {
     *maxy = y;
 }
 
+// Single send path for every struct reply on the client socket. SIGPIPE is
+// ignored, so a vanished client surfaces here as a short write or EPIPE;
+// log it and carry on serving the next connection instead of dying.
+static void send_motor_reply(int fd, const struct motor_message *msg) {
+  ssize_t n = write(fd, msg, sizeof(*msg));
+  if (n != (ssize_t)sizeof(*msg))
+    syslog(LOG_INFO, "reply to client incomplete (%zd of %zu bytes, %s)", n,
+           sizeof(*msg), strerror(errno));
+}
+
 void motor_status_get(struct motor_message *msg) {
   if (!msg)
     return;
@@ -1110,6 +1125,16 @@ static int run_profiled_move(int xsteps, int ysteps, int requested_speed,
 
   compute_axis_speeds(requested_speed, requested_speed, &max_speed_x,
                       &max_speed_y, false);
+
+  // Same rule as motor_steps_impl(): an axis with zero steps must not drag
+  // the shared TCU clock (the per-move min() fallback on kernels without
+  // MOTOR_SPEED_AXIS) below the speed of the axis that is actually moving.
+  // Without this, pan-only profiled moves run at the tilt speed and vice
+  // versa whenever the two configured speeds differ.
+  if (xsteps == 0)
+    max_speed_x = max_speed_y;
+  if (ysteps == 0)
+    max_speed_y = max_speed_x;
 
   int max_speed = max_speed_x;
   if (max_speed_y < max_speed)
@@ -1569,6 +1594,14 @@ static void daemonsetup() {
   // TODO: Implement a working signal handler */
   signal(SIGCHLD, SIG_IGN);
   signal(SIGHUP, SIG_IGN);
+  // A client vanishing between our write() and its read() must not kill the
+  // whole daemon: write() on that socket raises SIGPIPE, whose default
+  // action is process termination. This produced silent daemon deaths with
+  // no syslog/dmesg trace (e.g. the web UI save path runs "motors -R",
+  // whose busy window outlives short-lived CGI clients). Reply writes are
+  // checked instead; a dead client costs one incomplete reply, not the
+  // daemon.
+  signal(SIGPIPE, SIG_IGN);
 
   /* Fork off for the second time*/
   pid = fork();
@@ -1757,7 +1790,8 @@ int main(int argc, char *argv[]) {
              "clientfd is invalid after connection accept, socket doesnt work "
              "and is %i errno : %i",
              clientfd, errno);
-      syslog(LOG_DEBUG, "exiting...");
+      syslog(LOG_ERR, "accept() failed: %d (%s); exiting", errno,
+             strerror(errno));
       exit(EXIT_FAILURE);
     }
     syslog(LOG_DEBUG, "Accepting a connection\n");
@@ -1985,23 +2019,31 @@ int main(int argc, char *argv[]) {
         // functional parity
         motor_status_get_logical(&motor_message);
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
         break;
       case 'j': // get json
         motor_status_get_logical(&motor_message);
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
         break;
       case 'p': // get simple x y position
         motor_status_get_logical(&motor_message);
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
 
         break;
       case 'b': // is busy
         motor_status_get_logical(&motor_message);
+        // The kernel only reports MOTOR_IS_RUNNING once its motor thread
+        // services a queued move; a freshly dispatched profiled move (and
+        // every poll before the first MOTOR_MOVE ioctl lands) still reads
+        // as MOTOR_IS_STOP, which made "motors -b" report 0 while a move
+        // was visibly running. Our own motion-active flag covers that gap
+        // (async workers and the goback/cruise tracker maintain it).
+        if (access(MOTOR_ACTIVE_FLAG, F_OK) == 0)
+          motor_message.status = MOTOR_IS_RUNNING;
         syslog(LOG_DEBUG, "Got current status to load into command");
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
 
         break;
       case 's': // set speed
@@ -2048,9 +2090,14 @@ int main(int argc, char *argv[]) {
         // move and let it wind down before rewriting the config under it.
         motion_cancel_all(true);
         remove_motion_active_flag();
-        if (wait_until_idle(2000, 20) != 0)
+        // Keep this window short: the client that asked for the reload may
+        // already be gone (short-lived CGI), and the daemon serves one
+        // connection at a time -- a long busy window stalls every later
+        // motors command. SIGPIPE is ignored, so a vanished client only
+        // costs us the ack write, not the daemon.
+        if (wait_until_idle(400, 20) != 0)
           syslog(LOG_WARNING,
-                 "motors -R: motors still moving after 2s wait; reloading "
+                 "motors -R: motors still moving after 0.4s wait; reloading "
                  "config anyway");
         usleep(50 * 1000); // let cancelled workers pass their final checks
 
@@ -2111,13 +2158,13 @@ int main(int argc, char *argv[]) {
           motor_status_get_logical(&motor_message);
           if (!reload_ok)
             motor_message.status = MOTOR_RELOAD_FAILED;
-          write(clientfd, &motor_message, sizeof(struct motor_message));
+          send_motor_reply(clientfd, &motor_message);
         }
         break;
       case 'S': // show status
         motor_status_get_logical(&motor_message);
         motor_message.inversion_state = motor_inversion_state;
-        write(clientfd, &motor_message, sizeof(struct motor_message));
+        send_motor_reply(clientfd, &motor_message);
         syslog(LOG_DEBUG, "Sent motor status");
         break;
       }
