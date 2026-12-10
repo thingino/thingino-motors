@@ -1620,6 +1620,12 @@ static void daemonsetup() {
   /* Change the working directory */
   chdir("/dev/");
 
+  // uClibc caches the syslog socket fd in a static on the first
+  // syslog() call; main() syslogs before daemonizing, so close it
+  // here or the wipe below leaves LogFile stale and /dev/motor
+  // can land on the stale fd number.
+  closelog();
+
   /* Close all open file descriptors */
   int x;
   for (x = sysconf(_SC_OPEN_MAX); x >= 0; x--) {
@@ -1628,6 +1634,29 @@ static void daemonsetup() {
 
   /* Open the log file */
   openlog("motors-daemon", LOG_PID, LOG_DAEMON);
+
+  // Reserve the three stdio descriptors before any socket is created.
+  // S59motor launches this daemon with stderr closed (fd 2 free), so the
+  // listening socket's accepted client fds land on the free stdio slots;
+  // any library then writing to stderr inside a request handler (libjct's
+  // parse_json_file() prints "Error: Failed to open file
+  // '/etc/prudynt.json'" when that file is absent) is delivered to the
+  // client socket ahead of the reply. Clients read those bytes as the
+  // status struct and reject the ack ("Garbled reply from motors-daemon"
+  // on every 'motors -R'). Pointing closed stdio fds at /dev/null is
+  // standard daemon hygiene and keeps accept() allocations clear of
+  // fds 0/1/2.
+  for (int i = 0; i < 3; i++) {
+    if (fcntl(i, F_GETFD) != -1)
+      continue;
+    int nfd = open("/dev/null", O_RDWR);
+    if (nfd < 0)
+      continue;
+    if (nfd != i) {
+      dup2(nfd, i);
+      close(nfd);
+    }
+  }
 }
 
 void requestcleanup() {
