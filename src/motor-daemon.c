@@ -1244,9 +1244,33 @@ static void dispatch_profiled_move(int xsteps, int ysteps, int speed,
     syslog(LOG_DEBUG, "%s (sync fallback)", log_tag);
 }
 
+// One homing move, one axis at a time: pan first, then tilt. Homing is the
+// heaviest load the motors put on the supply (both axes run into their end
+// stops and stall there), and on cameras with a weak 5V rail two motors at
+// once can brown the board out. Costs the tilt travel in extra time.
+static int homing_move(int dx, int dy, int stepspeed, int timeout_ms) {
+  if (dx != 0) {
+    motor_steps(dx, 0, stepspeed);
+    if (wait_until_idle(timeout_ms, 100) != 0)
+      return -1;
+  }
+  if (dy != 0) {
+    motor_steps(0, dy, stepspeed);
+    if (wait_until_idle(timeout_ms, 100) != 0)
+      return -1;
+  }
+  return 0;
+}
+
 // Perform two-phase homing using relative moves and busy polling
 // Phase 1: rotate halfway to one side;
 // Phase 2: full way back to the opposite side
+//
+// From an unknown start p in [0, max] the axis stalls against a stop for
+// |p - max/2| steps in total: never more than max/2, and not at all when it
+// starts centred. Of the sweeps "+a, then -max", a = max/2 is the one with
+// the smallest worst case, and phase 2 cannot be shorter than max without
+// leaving some start positions short of the stop.
 static int enhanced_homing_daemon(int stepspeed) {
   struct motor_message status;
   motor_status_get(&status);
@@ -1315,8 +1339,7 @@ static int enhanced_homing_daemon(int stepspeed) {
       status.y);
     syslog(LOG_DEBUG, "Enhanced homing phase 1: dx=%d dy=%d speed=%d", half_x,
       half_y, stepspeed);
-    motor_steps(half_x, half_y, stepspeed);
-  if (wait_until_idle(t1_ms, 100) != 0) {
+  if (homing_move(half_x, half_y, stepspeed, t1_ms) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing phase 1 to complete.");
     return -1;
@@ -1330,8 +1353,7 @@ static int enhanced_homing_daemon(int stepspeed) {
       status.y);
     syslog(LOG_DEBUG, "Enhanced homing phase 2: dx=%d dy=%d speed=%d", -full_x,
       -full_y, stepspeed);
-    motor_steps(-full_x, -full_y, stepspeed);
-  if (wait_until_idle(t2_ms, 100) != 0) {
+  if (homing_move(-full_x, -full_y, stepspeed, t2_ms) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing phase 2 to complete.");
     return -1;
@@ -1345,8 +1367,7 @@ static int enhanced_homing_daemon(int stepspeed) {
       status.y);
     syslog(LOG_DEBUG, "Enhanced homing phase 3: dx=%d dy=%d speed=%d", half_x,
       half_y, stepspeed);
-    motor_steps(half_x, half_y, stepspeed);
-  if (wait_until_idle(t3_ms, 100) != 0) {
+  if (homing_move(half_x, half_y, stepspeed, t3_ms) != 0) {
     syslog(LOG_DEBUG,
            "Timeout waiting for enhanced homing center move to complete.");
     return -1;
@@ -1370,8 +1391,7 @@ static int enhanced_homing_daemon(int stepspeed) {
              "delta=%d,%d",
              status.x, status.y, center_x, center_y, corr_dx, corr_dy);
       physical_delta_to_steps(&corr_dx, &corr_dy);
-      motor_steps(corr_dx, corr_dy, stepspeed);
-      if (wait_until_idle(t3_ms, 100) != 0) {
+      if (homing_move(corr_dx, corr_dy, stepspeed, t3_ms) != 0) {
         syslog(LOG_DEBUG,
                "Timeout waiting for enhanced homing center correction.");
         return -1;
