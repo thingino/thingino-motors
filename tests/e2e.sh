@@ -56,6 +56,17 @@ s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
 s.send(b'{"cmd":"continuous","x":1,"y":0,"lease_ms":5000,"hold":true}\n'); print(s.recv(100)); time.sleep(0.3); s.close()
 PY
 sleep 0.2; ok "$($M busy)" "0" "closing a held connection stops"
+# a later goto from another client takes the axes over: closing the holder must not stop it
+python3 - "$T/sock" <<'PY'
+import socket,sys,time
+a=socket.socket(socket.AF_UNIX); a.connect(sys.argv[1])
+a.send(b'{"cmd":"continuous","x":1,"y":0,"lease_ms":5000,"hold":true}\n'); a.recv(100); time.sleep(0.2)
+b=socket.socket(socket.AF_UNIX); b.connect(sys.argv[1])
+b.send(b'{"cmd":"goto","x":0,"y":0}\n'); b.recv(100); b.close()
+time.sleep(0.1); a.close()
+PY
+sleep 0.2; ok "$($M busy)" "1" "closing an old holder keeps a later goto"
+$M stop
 # watch streams changes
 $M home --wait
 $M watch --json >"$T/watch" &
@@ -81,12 +92,29 @@ $M ircut night; ok "$?" "0" "ircut"
 $M status --json | grep -q '"caps":\[[^]]*"ircut"' && echo "ok   caps list ircut" || { echo "FAIL caps ircut"; fails=$((fails + 1)); }
 $M speed 100 pan; $M status --json | grep -q '"speed_pan":100' && echo "ok   speed" || { echo "FAIL speed"; fails=$((fails + 1)); }
 $M speed 99999 2>/dev/null; ok "$?" "1" "speed out of range"
+# an error reply names this request's fault, not an earlier one
+r=$(python3 -c "
+import socket
+s=socket.socket(socket.AF_UNIX); s.connect('$T/sock')
+s.send(b'{\"cmd\":\"speed\",\"speed\":99999}\n'); s.recv(300)
+s.send(b'{\"cmd\":\"goto\"}\n'); print(s.recv(300).decode().strip())
+s.send(b'{\"cmd\":\"speed\",\"speed\":300,\"axis\":\"roll\"}\n'); print(s.recv(300).decode().strip())")
+ok "$r" '{"status":"error","error":"goto needs x or y"}
+{"status":"error","error":"axis must be pan, tilt or both"}' "error text is not stale"
 sed -i 's/"steps_pan": *1000/"steps_pan": 1200/' "$T/thingino.json"; $M reload >/dev/null; $M status --json | grep -q '"steps_pan":1200' && echo "ok   reload" || { echo "FAIL reload"; fails=$((fails + 1)); }
 printf 'not json\n{"cmd":"bogus"}\n' | python3 -c "
 import socket,sys
 s=socket.socket(socket.AF_UNIX); s.connect('$T/sock'); s.send(sys.stdin.buffer.read()); import time; time.sleep(0.2); print(s.recv(300).decode())" >"$T/bad"
 grep -q 'malformed' "$T/bad" && grep -q 'unknown command' "$T/bad" && echo "ok   protocol errors" || { echo "FAIL protocol errors"; cat "$T/bad"; fails=$((fails + 1)); }
 $M frobnicate 2>/dev/null; ok "$?" "2" "usage error"
+# a preset list longer than 2 KiB arrives whole
+python3 - "$T/thingino.json" <<'PY'
+import json,sys
+c=json.load(open(sys.argv[1]))
+c["motors"]["presets"]=[{"id":i,"description":"Preset number %d near the garden gate" % i,"x":i*10,"y":50} for i in range(40)]
+json.dump(c,open(sys.argv[1],"w"))
+PY
+ok "$($M preset list | wc -l)" "40" "40 presets listed"
 kill $DPID; wait $DPID 2>/dev/null; ok "$(ls $T/sock 2>/dev/null)" "" "socket removed on exit"
 $M status >/dev/null 2>&1; ok "$?" "3" "no daemon = exit 3"
 if grep -E "Sanitizer|runtime error" "$T/log" >/dev/null 2>&1; then
