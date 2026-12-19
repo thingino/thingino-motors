@@ -28,6 +28,7 @@
 #define MAX_CLIENTS 16
 #define TICK_MS 20
 #define RVD_TRIES 15 /* every 2 s while raptor's rvd is not up yet */
+#define REPLY_MAX 65536 /* one reply line */
 #define HEARTBEAT_MS 10000 /* idle watchers get a status line, so a gone reader is noticed */
 
 struct client {
@@ -44,6 +45,7 @@ struct daemon_cfg {
 	bool inv[NAXES];
 	bool have_home;
 	int home[NAXES];
+	bool flip_from_config; /* picture flips from the streamer's config file */
 };
 
 static struct engine eng;
@@ -54,6 +56,7 @@ static const char *sock_path = MOTORS_SOCK_DEFAULT;
 static const char *conf_path = MOTORS_CONFIG_FILE;
 static volatile sig_atomic_t quit;
 static int ir_fifo = -1;
+static bool view_pushed; /* rvd or a view command set the flips */
 static char ir_fifo_path[64];
 
 static long now_ms(void)
@@ -205,6 +208,8 @@ static bool read_config(struct daemon_cfg *c)
 		c->inv[AX_PAN] = b;
 	if (jbool(m, "invert_y", &b))
 		c->inv[AX_TILT] = b;
+	if (jbool(m, "flip_from_config", &b))
+		c->flip_from_config = b;
 
 	pre = get_object_item(m, "presets");
 	if (pre && pre->type == JSON_ARRAY && get_array_size(pre) > 0) {
@@ -385,6 +390,28 @@ static void reply_rc(struct sb *b, int rc)
 
 /* ---- commands ---- */
 
+/*
+ * A command that drives the axes takes them over: an earlier held
+ * continuous move is gone, so its connection must not stop the new one
+ * when it closes. keep = the client that keeps (or gets) a hold.
+ */
+static void take_over(struct client *keep)
+{
+	int i;
+
+	for (i = 0; i < MAX_CLIENTS; i++)
+		if (&clients[i] != keep)
+			clients[i].hold = false;
+}
+
+/* a refused command takes nothing over */
+static int took(struct client *keep, int rc)
+{
+	if (!rc)
+		take_over(keep);
+	return rc;
+}
+
 static void cmd_preset(const struct req *r, struct sb *b)
 {
 	const char *op = req_str(r, "op");
@@ -413,7 +440,7 @@ static void cmd_preset(const struct req *r, struct sb *b)
 		if (!p || !jint(p, "x", &x) || !jint(p, "y", &y))
 			reply_err(b, "no such preset");
 		else
-			reply_rc(b, engine_goto(&eng, true, x, true, y, 0));
+			reply_rc(b, took(NULL, engine_goto(&eng, true, x, true, y, 0)));
 	} else if (!strcmp(op, "save")) {
 		struct motor_status st;
 		const char *desc = req_str(r, "description");
@@ -528,6 +555,68 @@ out:
 		free_json_value(root);
 }
 
+/*
+ * Picture flips where no raptor rvd answers: timps keeps them in
+ * /etc/timps.conf ("image.hflip = 1"), prudynt in /etc/prudynt.json.
+ * Opt-in (motors.flip_from_config); a flip pushed by rvd or `view` wins.
+ */
+static bool file_flip(bool *hf, bool *vf)
+{
+	/* the environment overrides are for the host tests */
+	const char *tc = getenv("MOTORS_TIMPS_CONF"), *pj = getenv("MOTORS_PRUDYNT_JSON");
+	FILE *f = fopen(tc ? tc : "/etc/timps.conf", "r");
+	char line[160];
+	int found = 0;
+	JsonValue *root, *img;
+
+	if (f) {
+		while (fgets(line, sizeof(line), f)) {
+			char *k = line, *v;
+			bool *dst;
+
+			while (*k == ' ' || *k == '\t')
+				k++;
+			if (!strncmp(k, "image.hflip", 11) && strchr(" \t=", k[11]))
+				dst = hf;
+			else if (!strncmp(k, "image.vflip", 11) && strchr(" \t=", k[11]))
+				dst = vf;
+			else
+				continue;
+			v = strchr(k, '=');
+			if (!v)
+				continue;
+			v++;
+			while (*v == ' ' || *v == '\t')
+				v++;
+			*dst = *v == '1' || !strncasecmp(v, "true", 4) || !strncasecmp(v, "yes", 3);
+			found++;
+		}
+		fclose(f);
+		if (found)
+			return true;
+	}
+	root = parse_json_file(pj ? pj : "/etc/prudynt.json");
+	if (!root)
+		return false;
+	img = get_object_item(root, "image");
+	if (img && img->type == JSON_OBJECT) {
+		found = jbool(img, "hflip", hf);
+		found |= jbool(img, "vflip", vf);
+	}
+	free_json_value(root);
+	return found;
+}
+
+static void view_from_config(const struct daemon_cfg *c)
+{
+	bool hf = false, vf = false;
+
+	if (!c->flip_from_config || view_pushed || !file_flip(&hf, &vf))
+		return;
+	engine_set_view(&eng, hf, vf);
+	syslog(LOG_INFO, "picture flip from config: hflip %d vflip %d", hf, vf);
+}
+
 static int apply_reload(void)
 {
 	struct daemon_cfg c;
@@ -536,25 +625,27 @@ static int apply_reload(void)
 
 	if (!ok)
 		return -ENOENT;
+	if (!eng.cal)
+		engine_set_range(&eng, c.hw.max);
 	for (ax = 0; ax < NAXES; ax++) {
 		eng.cfg.speed[ax] = c.hw.speed[ax];
-		eng.cfg.max[ax] = c.hw.max[ax];
 		eng.speed_ov[ax] = 0;
 		eng.inv[ax] = c.inv[ax];
 	}
 	engine_set_home(&eng, c.have_home, c.home[AX_PAN], c.home[AX_TILT]);
+	view_from_config(&c);
 	return 0;
 }
 
-/* returns 1 when the client asked for a watch */
 static void handle(struct client *cl, const char *line, struct sb *b)
 {
 	struct req r;
 	const char *cmd;
 	long now = now_ms();
-	int x = 0, y = 0, sp = 0;
+	int x = 0, y = 0, sp = 0, rc;
 	double dx, dy;
 
+	eng.err = NULL; /* an error text belongs to this request only */
 	if (proto_parse(line, &r)) {
 		reply_err(b, "malformed request");
 		return;
@@ -573,11 +664,14 @@ static void handle(struct client *cl, const char *line, struct sb *b)
 	} else if (!strcmp(cmd, "goto")) {
 		bool hx = req_int(&r, "x", &x), hy = req_int(&r, "y", &y);
 
-		reply_rc(b, hx || hy ? engine_goto(&eng, hx, x, hy, y, sp) : -EINVAL);
+		if (!hx && !hy)
+			reply_err(b, "goto needs x or y");
+		else
+			reply_rc(b, took(NULL, engine_goto(&eng, hx, x, hy, y, sp)));
 	} else if (!strcmp(cmd, "move")) {
 		req_int(&r, "x", &x);
 		req_int(&r, "y", &y);
-		reply_rc(b, engine_move(&eng, x, y, sp));
+		reply_rc(b, took(NULL, engine_move(&eng, x, y, sp)));
 	} else if (!strcmp(cmd, "continuous")) {
 		int lease = 0;
 
@@ -585,21 +679,25 @@ static void handle(struct client *cl, const char *line, struct sb *b)
 		req_num(&r, "x", &dx);
 		req_num(&r, "y", &dy);
 		req_int(&r, "lease_ms", &lease);
-		cl->hold = req_bool(&r, "hold", false);
-		reply_rc(b, engine_continuous(&eng, dx, dy, lease, now));
+		rc = took(cl, engine_continuous(&eng, dx, dy, lease, now));
+		if (!rc)
+			cl->hold = req_bool(&r, "hold", false);
+		reply_rc(b, rc);
 	} else if (!strcmp(cmd, "stop")) {
-		cl->hold = false;
-		reply_rc(b, engine_stop(&eng));
+		reply_rc(b, took(NULL, engine_stop(&eng)));
 	} else if (!strcmp(cmd, "home")) {
-		reply_rc(b, engine_home(&eng));
+		reply_rc(b, took(NULL, engine_home(&eng)));
 	} else if (!strcmp(cmd, "calibrate")) {
-		reply_rc(b, engine_calibrate(&eng, now));
+		reply_rc(b, took(NULL, engine_calibrate(&eng, now)));
 	} else if (!strcmp(cmd, "speed")) {
 		const char *axis = req_str(&r, "axis");
 		int ax = !axis || !strcmp(axis, "both") ? -1 : !strcmp(axis, "pan") ? AX_PAN
 			 : !strcmp(axis, "tilt") ? AX_TILT : -2;
 
-		reply_rc(b, ax == -2 ? -EINVAL : engine_set_speed(&eng, ax, sp));
+		if (ax == -2)
+			reply_err(b, "axis must be pan, tilt or both");
+		else
+			reply_rc(b, engine_set_speed(&eng, ax, sp));
 	} else if (!strcmp(cmd, "preset")) {
 		cmd_preset(&r, b);
 	} else if (!strcmp(cmd, "ircut")) {
@@ -612,8 +710,9 @@ static void handle(struct client *cl, const char *line, struct sb *b)
 	} else if (!strcmp(cmd, "view")) {
 		int hf = eng.view[AX_PAN], vf = eng.view[AX_TILT];
 
-		req_int(&r, "hflip", &hf);
-		req_int(&r, "vflip", &vf);
+		/* only a set counts as pushed; a plain query does not */
+		if (req_int(&r, "hflip", &hf) | req_int(&r, "vflip", &vf))
+			view_pushed = true;
 		engine_set_view(&eng, hf != 0, vf != 0);
 		sb_printf(b, "{\"status\":\"ok\",\"hflip\":%s,\"vflip\":%s}\n", hf ? "true" : "false",
 			  vf ? "true" : "false");
@@ -701,7 +800,7 @@ static void client_close(struct client *cl)
 	if (cl->fd < 0)
 		return;
 	close(cl->fd);
-	if (cl->hold)
+	if (cl->hold && (eng.cont[AX_PAN] || eng.cont[AX_TILT]))
 		engine_stop(&eng); /* a held move dies with its connection */
 	memset(cl, 0, sizeof(*cl));
 	cl->fd = -1;
@@ -737,13 +836,18 @@ static void client_read(struct client *cl)
 	cl->len += (size_t)n;
 	cl->buf[cl->len] = 0;
 	while ((nl = memchr(cl->buf, '\n', cl->len))) {
-		char out[2048];
+		/* a long preset list must not be cut: room for every preset id */
+		static char out[REPLY_MAX];
 		struct sb b;
 		size_t used = (size_t)(nl - cl->buf) + 1;
 
 		*nl = 0;
 		sb_init(&b, out, sizeof(out));
 		handle(cl, cl->buf, &b);
+		if (b.over) {
+			sb_init(&b, out, sizeof(out));
+			reply_err(&b, "reply too long");
+		}
 		memmove(cl->buf, cl->buf + used, cl->len - used);
 		cl->len -= used;
 		client_send(cl, out, b.len);
@@ -886,6 +990,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	ircut_fifo_open();
+	view_from_config(&dcfg);
 	write_pid(pidfile);
 	for (i = 0; i < MAX_CLIENTS; i++)
 		clients[i].fd = -1;
@@ -968,6 +1073,7 @@ int main(int argc, char **argv)
 			rvd_tries++;
 			if (rvd_flip(&hf, &vf)) {
 				engine_set_view(&eng, hf, vf);
+				view_pushed = true;
 				rvd_tries = RVD_TRIES;
 				syslog(LOG_INFO, "picture flip from rvd: hflip %d vflip %d", hf, vf);
 			}

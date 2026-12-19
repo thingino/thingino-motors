@@ -70,12 +70,16 @@ static int f_stop(int a)
 }
 static int f_position(int a, int *p) { *p = fa[a].pos; return 0; }
 static int f_setpos(int a, int p) { fa[a].pos = p; set_pos_calls++; return 0; }
+static int range_seen[NAXES];
+static void f_set_range(int a, int max) { range_seen[a] = max; }
 static int f_busy(int a) { return fa[a].active; }
 
+static int fb_lo, fb_hi;
+static void f_speed_range(int *lo, int *hi) { *lo = fb_lo; *hi = fb_hi; }
 static struct motor_backend fb = {
 	.name = "fake", .caps = MOTOR_CAP_SPEED | MOTOR_CAP_POSITION | MOTOR_CAP_HOMING,
 	.min_move = 1, .open = f_open, .close = f_close, .move = f_move, .stop = f_stop,
-	.position = f_position, .set_position = f_setpos, .busy = f_busy, .poll = f_poll,
+	.position = f_position, .set_position = f_setpos, .busy = f_busy, .poll = f_poll, .set_range = f_set_range,
 };
 
 static int ir_calls, ir_present;
@@ -170,6 +174,18 @@ static void test_speed_limit(void)
 	CHECK(engine_goto(&e, true, 100, false, 0, 0) == 0);
 	CHECK(fa[AX_PAN].speed == 100);
 	CHECK(engine_set_speed(&e, -1, 0) < 0);
+	/* a backend with a narrower range: limits and status follow it */
+	fb_lo = 100;
+	fb_hi = 400;
+	fb.speed_range = f_speed_range;
+	setup(false, false);
+	CHECK(engine_goto(&e, true, 900, false, 0, 0) == 0);
+	CHECK(fa[AX_PAN].speed == 400);
+	CHECK(engine_goto(&e, true, 100, false, 0, 20) == 0);
+	CHECK(fa[AX_PAN].speed == 100);
+	CHECK(engine_set_speed(&e, AX_PAN, 50) < 0 && strstr(e.err, "100..400"));
+	CHECK(engine_set_speed(&e, AX_PAN, 500) < 0);
+	fb.speed_range = NULL;
 }
 
 static void test_stop(void)
@@ -319,6 +335,45 @@ static void test_ircut_caps(void)
 	fb.caps &= ~MOTOR_CAP_IRCUT;
 }
 
+/* a goto or move that leaves a continuous axis alone stops it: it has no lease any more */
+static void test_goto_ends_other_continuous(void)
+{
+	setup(false, false);
+	CHECK(engine_continuous(&e, 0, 1.0, 300, clk) == 0);
+	run(100);
+	CHECK(fa[AX_TILT].active);
+	CHECK(engine_goto(&e, true, 600, false, 0, 0) == 0);
+	run(60);
+	CHECK(!fa[AX_TILT].active); /* stopped, not running on to the end */
+	run(1500);
+	CHECK(fa[AX_TILT].pos < 300 && fa[AX_PAN].pos == 600);
+
+	setup(false, false);
+	CHECK(engine_continuous(&e, 0, -1.0, 300, clk) == 0);
+	run(100);
+	CHECK(engine_move(&e, 0, 0, 0) == 0);
+	run(60);
+	CHECK(!fa[AX_TILT].active);
+	run(1000);
+	CHECK(fa[AX_TILT].pos > 100);
+}
+
+/* reload with a new travel reaches the backend too */
+static void test_set_range(void)
+{
+	int max[NAXES] = { 1200, 400 };
+	struct motor_status s;
+
+	setup(false, false);
+	range_seen[AX_PAN] = range_seen[AX_TILT] = 0;
+	engine_set_range(&e, max);
+	CHECK(range_seen[AX_PAN] == 1200 && range_seen[AX_TILT] == 0);
+	CHECK(engine_goto(&e, true, 1200, false, 0, 0) == 0);
+	run(3000);
+	engine_status(&e, &s);
+	CHECK(s.pos[AX_PAN] == 1200 && s.max[AX_PAN] == 1200);
+}
+
 int main(void)
 {
 	test_goto_and_clamp();
@@ -331,6 +386,8 @@ int main(void)
 	test_view_flip();
 	test_status_changes();
 	test_ircut_caps();
+	test_goto_ends_other_continuous();
+	test_set_range();
 	printf(fails ? "engine: %d FAILED\n" : "engine: all passed\n", fails);
 	return fails != 0;
 }
