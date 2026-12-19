@@ -123,8 +123,47 @@ with `flip_from_config: true` the daemon also reads `image.hflip` /
 `image.vflip` from /etc/timps.conf or /etc/prudynt.json at start and on
 `reload`, unless rvd or a `view` command has set them.
 
+## WebSocket control (optional)
+
+`make WS=1` (TLS: `WS_TLS=1`, needs mbedTLS) adds a WebSocket listener to the
+daemon for low-latency PTZ from a browser. Without `WS=1` the daemon has no
+WebSocket code. Even when built in, it only starts with `motors.ws_enabled:
+true`. The listener and its clients run in the same poll loop as `/dev/md` and
+call the engine directly; there are no threads.
+
+    ws[s]://<camera>:8089/ws?token=<token>     (or an X-Motors-Token header)
+
+- Access: the per-boot token in `ws_token_file` (default /run/motors.token,
+  mode 0640), or `ws_token` from the config. A browser can only send the
+  token in the query string; use wss:// where the network is not trusted.
+  The Origin must match the Host or be listed in `ws_origins`. At most
+  `ws_max_clients` (4) clients, each limited to `ws_rate_limit` commands/s
+  (25). ws:// and wss:// share `ws_port` (8089, IPv4 only, `ws_bind`); with
+  TLS on, /run/motors.tls exists. The WebSocket settings take effect on a
+  daemon restart, not on `reload`.
+- Loopback: peers in 127.0.0.0/8 need no token while `ws_trust_loopback` is
+  true (the default). Behind a reverse proxy on the camera every remote peer
+  then looks local: set it false there.
+- Frames out: `{"type":"hello"|"status","x","y","x_max","y_max","speed",
+  "moving","inversion"}`, `{"type":"ack","id","cmd"[,"x","y"]}`,
+  `{"type":"error"[,"id"],"code","msg"}`. A subscribed client gets a status
+  line every `interval_ms` when something changed, at least every 5 s.
+- Commands: `move` (`mode` rel|abs, x/y), `vector` (x/y -1000..1000, the
+  joystick), `stop`, `home` (calibrate), `speed`, `status`, `subscribe`
+  (`interval_ms` 50..5000, 0 = off), `ping`, all with an optional `id`.
+- Held moves: a `vector`, or a `move rel` by a full travel (a held button),
+  is a continuous move. The daemon renews its lease only while the client is
+  alive: the move stops when the socket closes, when the client goes quiet
+  for 1.5 s (it is pinged every 0.5 s meanwhile), or on `stop`/vector 0.
+  `joystick_sensitivity` (0.05..4, default 2) shapes the speed curve.
+- One loop serves everything: a peer that stops reading holds it for up to
+  250 ms per write before it is dropped, a TLS handshake computes inside it
+  (one at a time), and a client's commands are handled 16 per round.
+
 ## Tests
 
-`make test` runs the engine against a fake backend and the protocol parser;
+`make test` runs the engine against a fake backend, the protocol parser, the
+vendor backend against a fake /dev/motor and the WebSocket frame parser;
 `make sim JCT_PREFIX=... && sh tests/e2e.sh` runs the daemon and CLI end to
-end on a simulated motor.
+end on a simulated motor; `make sim WS=1 ... && python3 tests/ws_e2e.py` does
+the same over the WebSocket.

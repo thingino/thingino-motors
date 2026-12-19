@@ -24,8 +24,16 @@
 #include "engine.h"
 #include "motors.h"
 #include "proto.h"
+#ifdef MOTORS_WS
+#include "motors_ws.h"
+#endif
 
 #define MAX_CLIENTS 16
+#ifdef MOTORS_WS
+#define MWS_FDS MWS_MAX_FDS
+#else
+#define MWS_FDS 0
+#endif
 #define TICK_MS 20
 #define RVD_TRIES 15 /* every 2 s while raptor's rvd is not up yet */
 #define REPLY_MAX 65536 /* one reply line */
@@ -402,7 +410,17 @@ static void take_over(struct client *keep)
 	for (i = 0; i < MAX_CLIENTS; i++)
 		if (&clients[i] != keep)
 			clients[i].hold = false;
+#ifdef MOTORS_WS
+	mws_drop_owner();
+#endif
 }
+
+#ifdef MOTORS_WS
+static void ws_take_over(void)
+{
+	take_over(NULL);
+}
+#endif
 
 /* a refused command takes nothing over */
 static int took(struct client *keep, int rc)
@@ -990,6 +1008,10 @@ int main(int argc, char **argv)
 	}
 	ircut_fifo_open();
 	view_from_config(&dcfg);
+#ifdef MOTORS_WS
+	if (mws_start(conf_path, &eng, ws_take_over))
+		syslog(LOG_WARNING, "WebSocket listener not started, /dev/md still serves");
+#endif
 	write_pid(pidfile);
 	for (i = 0; i < MAX_CLIENTS; i++)
 		clients[i].fd = -1;
@@ -1000,8 +1022,8 @@ int main(int argc, char **argv)
 	       be->name, dcfg.hw.max[AX_PAN], dcfg.hw.max[AX_TILT]);
 
 	while (!quit) {
-		struct pollfd pfd[MAX_CLIENTS + 2];
-		int n = 0, map[MAX_CLIENTS + 2], timeout, k;
+		struct pollfd pfd[MAX_CLIENTS + 2 + MWS_FDS];
+		int n = 0, map[MAX_CLIENTS + 2], timeout, k, nws = 0;
 		struct motor_status st;
 
 		engine_status(&eng, &st);
@@ -1038,7 +1060,16 @@ int main(int argc, char **argv)
 				pfd[n].events = POLLIN;
 				map[n++] = i;
 			}
-		rc = poll(pfd, n, timeout);
+#ifdef MOTORS_WS
+		{
+			int wt = mws_timeout(now_ms());
+
+			if (wt >= 0 && (timeout < 0 || wt < timeout))
+				timeout = wt;
+			nws = mws_pollfds(pfd + n);
+		}
+#endif
+		rc = poll(pfd, n + nws, timeout);
 		if (rc < 0 && errno != EINTR)
 			break;
 		for (k = 0; rc > 0 && k < n; k++) {
@@ -1065,6 +1096,11 @@ int main(int argc, char **argv)
 				client_read(&clients[map[k]]);
 			}
 		}
+#ifdef MOTORS_WS
+		if (rc > 0 && nws)
+			mws_handle(pfd + n, nws, now_ms());
+		mws_tick(now_ms());
+#endif
 		if (rvd_tries < RVD_TRIES && now_ms() >= next_rvd) {
 			bool hf, vf;
 
@@ -1092,6 +1128,9 @@ int main(int argc, char **argv)
 		write_active_flag(st.busy);
 	}
 
+#ifdef MOTORS_WS
+	mws_stop();
+#endif
 	engine_stop(&eng);
 	be->close();
 	write_active_flag(false);
