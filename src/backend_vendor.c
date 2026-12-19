@@ -62,6 +62,8 @@ static struct motor_cfg cfg;
 static bool anchor_mode;
 static int want[NAXES];
 static bool want_set[NAXES];
+static bool rebase_due; /* a calibrated zero waits to go into the kernel */
+static bool rebase(void);
 
 static void sysfs_write(const char *path, const char *v)
 {
@@ -85,6 +87,37 @@ static int cnt(struct motor_message *m, int axis)
 	return axis == AX_PAN ? m->x : m->y;
 }
 
+/*
+ * The drivers behind /dev/motor take different speeds and ignore others
+ * without an error: motor/ and ms419xx/ 100..900, motors-pp/ 1..2000
+ * (MOTOR_MIN_SPEED / MOTOR_MAX_SPEED in their motor.h). All report the
+ * speed they run in MOTOR_GET_STATUS, so ask for 901 and read it back.
+ */
+static int spd_lo = 100, spd_hi = 900;
+
+static void probe_speed_range(void)
+{
+	struct motor_message m;
+	int old, v = 901;
+
+	if (status(&m))
+		return;
+	old = m.speed;
+	ioctl(fd, IOC_SPEED, &v);
+	if (status(&m) == 0 && m.speed == 901) {
+		spd_lo = 1;
+		spd_hi = 2000;
+	}
+	if (old > 0)
+		ioctl(fd, IOC_SPEED, &old);
+}
+
+static void v_speed_range(int *lo, int *hi)
+{
+	*lo = spd_lo;
+	*hi = spd_hi;
+}
+
 static int v_open(const struct motor_cfg *c)
 {
 	struct motor_message m;
@@ -102,7 +135,12 @@ static int v_open(const struct motor_cfg *c)
 	shared = c->gpio_switch >= 0;
 	if (status(&m))
 		return -EIO;
+	spd_lo = 100;
+	spd_hi = 900;
+	probe_speed_range();
 	memset(va, 0, sizeof(va));
+	want_set[AX_PAN] = want_set[AX_TILT] = false;
+	rebase_due = false;
 	for (i = 0; i < NAXES; i++) {
 		int k = cnt(&m, i);
 
@@ -117,6 +155,10 @@ static void v_close(void)
 {
 	if (fd >= 0) {
 		ioctl(fd, IOC_STOP, NULL);
+		/* a stop during the home run must not lose the calibrated zero */
+		va[AX_PAN].pending = va[AX_TILT].pending = false;
+		if (rebase_due)
+			rebase();
 		close(fd);
 	}
 	fd = -1;
@@ -153,7 +195,11 @@ static void flush(void)
 	sp.x = va[AX_PAN].speed;
 	sp.y = va[AX_TILT].speed;
 	if (ioctl(fd, IOC_SPEED_AXIS, &sp) && (errno == EINVAL || errno == ENOTTY || errno == ENOSYS)) {
-		int slow = sp.x < sp.y ? sp.x : sp.y;
+		/*
+		 * One timer drives both axes: an axis that does not move must
+		 * not slow the other; two moving axes share the slower speed.
+		 */
+		int slow = !n[AX_TILT] ? sp.x : !n[AX_PAN] ? sp.y : sp.x < sp.y ? sp.x : sp.y;
 
 		ioctl(fd, IOC_SPEED, &slow);
 	}
@@ -207,6 +253,56 @@ static int v_position(int axis, int *raw)
 	return 0;
 }
 
+/*
+ * A limitless kernel has no zero of its own: a zero kept only in the offset
+ * is lost when the daemon restarts (v_open sees a counter outside 0..max and
+ * re-centres). Move it into the kernel counter. MOTOR_RESET sets the counter
+ * and then drives to max/2 (motor.c motor_ops_reset -> motor_ops_goback), so
+ * max = 2 * cur + 1 makes that drive zero steps. The counter also picks the
+ * coil phase (cur % 8), so it is only shifted by a multiple of 8; the rest
+ * (at most 4 steps, 7 at an end of the range) stays in the offset.
+ */
+/* true when done (or not possible), false while the kernel still runs */
+static bool rebase(void)
+{
+	struct motor_message m;
+	struct reset_data r;
+	int c[NAXES], want_raw[NAXES], i;
+
+	if (status(&m))
+		return true;
+	/* the kernel reports running until the timer tick after the last step */
+	if (m.status == 1 || va[AX_PAN].pending || va[AX_TILT].pending)
+		return false;
+	for (i = 0; i < NAXES; i++) {
+		int k = cnt(&m, i), d;
+
+		want_raw[i] = k + va[i].offset;
+		d = ((k - want_raw[i]) % 8 + 8) % 8;
+		if (d > 4)
+			d -= 8;
+		c[i] = want_raw[i] + d;
+		if (c[i] < 0)
+			c[i] += 8;
+		if (c[i] > cfg.max[i])
+			c[i] -= 8;
+		if (c[i] < 0 || c[i] > cfg.max[i])
+			return true; /* a range this short keeps the offset */
+	}
+	r.x_max = 2 * (unsigned)c[AX_PAN] + 1;
+	r.y_max = 2 * (unsigned)c[AX_TILT] + 1;
+	r.x_cur = (unsigned)c[AX_PAN];
+	r.y_cur = (unsigned)c[AX_TILT];
+	if (ioctl(fd, IOC_RESET, &r)) {
+		syslog(LOG_ERR, "vendor: rebase: %s", strerror(errno));
+		return true;
+	}
+	if (status(&m) == 0)
+		for (i = 0; i < NAXES; i++)
+			va[i].offset = want_raw[i] - cnt(&m, i);
+	return true;
+}
+
 static int v_set_position(int axis, int raw)
 {
 	struct motor_message m;
@@ -216,6 +312,12 @@ static int v_set_position(int axis, int raw)
 		return -EIO;
 	if (!anchor_mode) {
 		va[axis].offset = raw - cnt(&m, axis);
+		/* both axes set (calibrate): keep the new zero in the kernel */
+		want_set[axis] = true;
+		if (want_set[AX_PAN] && want_set[AX_TILT]) {
+			want_set[AX_PAN] = want_set[AX_TILT] = false;
+			rebase_due = !rebase(); /* else from poll, once idle */
+		}
 		return 0;
 	}
 	/* both axes are anchored together: the second call sends it */
@@ -237,19 +339,36 @@ static int v_set_position(int axis, int raw)
 	return 0;
 }
 
+static void v_set_range(int axis, int max)
+{
+	cfg.max[axis] = max;
+}
+
+static void rebase_if_due(void)
+{
+	if (rebase_due)
+		rebase_due = !rebase();
+}
+
 static int v_busy(int axis)
 {
 	struct motor_message m;
 
 	if (va[axis].pending)
 		return 1;
-	if (!va[axis].active)
+	if (!va[axis].active) {
+		rebase_if_due();
 		return 0;
+	}
 	if (status(&m) || m.status != 1) {
 		va[axis].active = false;
+		rebase_if_due();
 		return 0;
 	}
 	if (cnt(&m, axis) == va[axis].tgt) {
+		/* a due rebase needs one more look once the kernel is idle */
+		if (rebase_due)
+			return 1;
 		va[axis].active = false;
 		return 0;
 	}
@@ -258,6 +377,7 @@ static int v_busy(int axis)
 
 static void v_poll(void)
 {
+	rebase_if_due();
 	flush();
 }
 
@@ -296,6 +416,7 @@ const struct motor_backend backend_vendor = {
 	.name = "vendor",
 	.caps = MOTOR_CAP_SPEED | MOTOR_CAP_POSITION | MOTOR_CAP_HOMING | MOTOR_CAP_IRCUT,
 	.min_move = 1,
+	.speed_range = v_speed_range,
 	.open = v_open,
 	.close = v_close,
 	.move = v_move,
@@ -306,4 +427,5 @@ const struct motor_backend backend_vendor = {
 	.poll = v_poll,
 	.ircut = v_ircut,
 	.ircut_present = v_ircut_present,
+	.set_range = v_set_range,
 };
