@@ -385,6 +385,28 @@ static void reply_rc(struct sb *b, int rc)
 
 /* ---- commands ---- */
 
+/*
+ * A command that drives the axes takes them over: an earlier held
+ * continuous move is gone, so its connection must not stop the new one
+ * when it closes. keep = the client that keeps (or gets) a hold.
+ */
+static void take_over(struct client *keep)
+{
+	int i;
+
+	for (i = 0; i < MAX_CLIENTS; i++)
+		if (&clients[i] != keep)
+			clients[i].hold = false;
+}
+
+/* a refused command takes nothing over */
+static int took(struct client *keep, int rc)
+{
+	if (!rc)
+		take_over(keep);
+	return rc;
+}
+
 static void cmd_preset(const struct req *r, struct sb *b)
 {
 	const char *op = req_str(r, "op");
@@ -413,7 +435,7 @@ static void cmd_preset(const struct req *r, struct sb *b)
 		if (!p || !jint(p, "x", &x) || !jint(p, "y", &y))
 			reply_err(b, "no such preset");
 		else
-			reply_rc(b, engine_goto(&eng, true, x, true, y, 0));
+			reply_rc(b, took(NULL, engine_goto(&eng, true, x, true, y, 0)));
 	} else if (!strcmp(op, "save")) {
 		struct motor_status st;
 		const char *desc = req_str(r, "description");
@@ -546,15 +568,15 @@ static int apply_reload(void)
 	return 0;
 }
 
-/* returns 1 when the client asked for a watch */
 static void handle(struct client *cl, const char *line, struct sb *b)
 {
 	struct req r;
 	const char *cmd;
 	long now = now_ms();
-	int x = 0, y = 0, sp = 0;
+	int x = 0, y = 0, sp = 0, rc;
 	double dx, dy;
 
+	eng.err = NULL; /* an error text belongs to this request only */
 	if (proto_parse(line, &r)) {
 		reply_err(b, "malformed request");
 		return;
@@ -573,11 +595,14 @@ static void handle(struct client *cl, const char *line, struct sb *b)
 	} else if (!strcmp(cmd, "goto")) {
 		bool hx = req_int(&r, "x", &x), hy = req_int(&r, "y", &y);
 
-		reply_rc(b, hx || hy ? engine_goto(&eng, hx, x, hy, y, sp) : -EINVAL);
+		if (!hx && !hy)
+			reply_err(b, "goto needs x or y");
+		else
+			reply_rc(b, took(NULL, engine_goto(&eng, hx, x, hy, y, sp)));
 	} else if (!strcmp(cmd, "move")) {
 		req_int(&r, "x", &x);
 		req_int(&r, "y", &y);
-		reply_rc(b, engine_move(&eng, x, y, sp));
+		reply_rc(b, took(NULL, engine_move(&eng, x, y, sp)));
 	} else if (!strcmp(cmd, "continuous")) {
 		int lease = 0;
 
@@ -585,21 +610,25 @@ static void handle(struct client *cl, const char *line, struct sb *b)
 		req_num(&r, "x", &dx);
 		req_num(&r, "y", &dy);
 		req_int(&r, "lease_ms", &lease);
-		cl->hold = req_bool(&r, "hold", false);
-		reply_rc(b, engine_continuous(&eng, dx, dy, lease, now));
+		rc = took(cl, engine_continuous(&eng, dx, dy, lease, now));
+		if (!rc)
+			cl->hold = req_bool(&r, "hold", false);
+		reply_rc(b, rc);
 	} else if (!strcmp(cmd, "stop")) {
-		cl->hold = false;
-		reply_rc(b, engine_stop(&eng));
+		reply_rc(b, took(NULL, engine_stop(&eng)));
 	} else if (!strcmp(cmd, "home")) {
-		reply_rc(b, engine_home(&eng));
+		reply_rc(b, took(NULL, engine_home(&eng)));
 	} else if (!strcmp(cmd, "calibrate")) {
-		reply_rc(b, engine_calibrate(&eng, now));
+		reply_rc(b, took(NULL, engine_calibrate(&eng, now)));
 	} else if (!strcmp(cmd, "speed")) {
 		const char *axis = req_str(&r, "axis");
 		int ax = !axis || !strcmp(axis, "both") ? -1 : !strcmp(axis, "pan") ? AX_PAN
 			 : !strcmp(axis, "tilt") ? AX_TILT : -2;
 
-		reply_rc(b, ax == -2 ? -EINVAL : engine_set_speed(&eng, ax, sp));
+		if (ax == -2)
+			reply_err(b, "axis must be pan, tilt or both");
+		else
+			reply_rc(b, engine_set_speed(&eng, ax, sp));
 	} else if (!strcmp(cmd, "preset")) {
 		cmd_preset(&r, b);
 	} else if (!strcmp(cmd, "ircut")) {
@@ -701,7 +730,7 @@ static void client_close(struct client *cl)
 	if (cl->fd < 0)
 		return;
 	close(cl->fd);
-	if (cl->hold)
+	if (cl->hold && (eng.cont[AX_PAN] || eng.cont[AX_TILT]))
 		engine_stop(&eng); /* a held move dies with its connection */
 	memset(cl, 0, sizeof(*cl));
 	cl->fd = -1;
